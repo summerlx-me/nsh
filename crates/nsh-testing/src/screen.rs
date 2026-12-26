@@ -696,6 +696,14 @@ pub struct LayoutText {
     pub content: Bounds<Points>,
 }
 
+/// The kind of press determines which views can receive it.
+#[derive(Clone, Copy)]
+pub(crate) enum PressKind {
+    Tap,
+    Long,
+    Mouse,
+}
+
 /// Which views a selector matched, for a step that acts on one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
@@ -3348,7 +3356,7 @@ impl Screen {
     /// Only retry a selector that matched nothing on screen: a visible
     /// match may simply have no press handler. Picking an index in a
     /// larger set could name an entirely different view.
-    pub(crate) fn press_miss(&self, selector: &Selector) -> Option<String> {
+    pub(crate) fn press_miss(&self, selector: &Selector, kind: PressKind) -> Option<String> {
         if selector.parts.iter().any(|part| part.nth.is_some())
             || !self.resolve(selector).is_empty()
         {
@@ -3356,6 +3364,14 @@ impl Screen {
         }
         let [id] = self.resolve_among(selector, &self.attached())[..] else {
             return None;
+        };
+        // Bringing the match into view must give this step a target.
+        // A non-primary mouse button can be sent to any view.
+        match kind {
+            PressKind::Tap if self.press_disabled(id) => return None,
+            PressKind::Tap => self.pressable_from(id)?,
+            PressKind::Long => self.long_pressable_from(id)?,
+            PressKind::Mouse => id,
         };
         let bounds = self.drawn_bounds_in_root(id)?;
         if bounds.is_empty() || self.in_hidden_view(id) {
@@ -3684,28 +3700,30 @@ impl Screen {
                 Pick::One(target)
             };
         }
-        if !matches.is_empty()
-            && matches.iter().all(|id| {
-                let target = self.up_to(*id, |v| v.events.contains(EventKind::Press));
-                self.disabled_from(*id, target)
-            })
-        {
+        if !matches.is_empty() && matches.iter().all(|&id| self.press_disabled(id)) {
             return Pick::Disabled;
         }
-        self.pick(selector, |id| {
-            let pressable = |v: &View| v.events.contains(EventKind::Press);
-            // A view in no pressable one that holds a combobox (a
-            // `Select`'s root, which its `testID` names): its trigger, as
-            // a `Button`'s `testID` names what the user presses.
-            let id = match self.up_to(id, pressable) {
-                Some(_) => id,
-                None => self.down_to(id, |v| {
-                    v.role == AccessibilityRole::Combobox && pressable(v)
-                })?,
-            };
-            let target = self.up_to(id, pressable)?;
-            (!self.disabled_from(id, Some(target))).then_some(target)
-        })
+        self.pick(selector, |id| self.pressable_from(id))
+    }
+
+    fn press_disabled(&self, id: NodeId) -> bool {
+        let target = self.up_to(id, |v| v.events.contains(EventKind::Press));
+        self.disabled_from(id, target)
+    }
+
+    fn pressable_from(&self, id: NodeId) -> Option<NodeId> {
+        let pressable = |v: &View| v.events.contains(EventKind::Press);
+        // A view in no pressable one that holds a combobox (a
+        // `Select`'s root, which its `testID` names): its trigger, as
+        // a `Button`'s `testID` names what the user presses.
+        let id = match self.up_to(id, pressable) {
+            Some(_) => id,
+            None => self.down_to(id, |v| {
+                v.role == AccessibilityRole::Combobox && pressable(v)
+            })?,
+        };
+        let target = self.up_to(id, pressable)?;
+        (!self.disabled_from(id, Some(target))).then_some(target)
     }
 
     /// Whether `id` or a view around it in its own window is disabled: a
@@ -3787,16 +3805,18 @@ impl Screen {
     /// The view the selector names, for a long press: it, or its nearest
     /// ancestor that hears long presses or presses.
     pub(crate) fn long_pressable(&self, selector: &Selector) -> Pick {
-        self.pick(selector, |id| {
-            // A view watching touches hears a held finger too (a context
-            // menu's trigger).
-            let target = self.up_to(id, |v| {
-                v.events.contains(EventKind::LongPress)
-                    || v.events.contains(EventKind::Press)
-                    || v.events.contains(EventKind::Touch)
-            })?;
-            (!self.disabled_from(id, Some(target))).then_some(target)
-        })
+        self.pick(selector, |id| self.long_pressable_from(id))
+    }
+
+    fn long_pressable_from(&self, id: NodeId) -> Option<NodeId> {
+        // A view watching touches hears a held finger too (a context
+        // menu's trigger).
+        let target = self.up_to(id, |v| {
+            v.events.contains(EventKind::LongPress)
+                || v.events.contains(EventKind::Press)
+                || v.events.contains(EventKind::Touch)
+        })?;
+        (!self.disabled_from(id, Some(target))).then_some(target)
     }
 
     /// How long a press on `id` must last to be a long one, in milliseconds.
@@ -6446,11 +6466,12 @@ mod tests {
         screen.windows.push((2, "tools".into()));
         screen.set_window_size(2, Size::new(Points(300.), Points(200.)));
         let selector = Selector::parse("text:/more/i").unwrap();
-        let hint = screen.press_miss(&selector).unwrap();
+        assert_eq!(screen.press_miss(&selector, PressKind::Tap), None);
+        let hint = screen.press_miss(&selector, PressKind::Mouse).unwrap();
         assert!(hint.contains("viewport width=300 height=200"), "{hint}");
         assert!(hint.contains("x=400 y=0"), "{hint}");
         screen.set_window_hidden(2, true);
-        assert_eq!(screen.press_miss(&selector), None);
+        assert_eq!(screen.press_miss(&selector, PressKind::Mouse), None);
     }
 
     #[test]
@@ -6468,12 +6489,12 @@ mod tests {
             insert(ROOT, 4),
         ]));
         let more = Selector::parse("More").unwrap();
-        assert_eq!(screen.press_miss(&more), None);
+        assert_eq!(screen.press_miss(&more, PressKind::Mouse), None);
         screen.apply(&batch(vec![frame(2, 280., 0., 60., 36.)]));
         assert_eq!(screen.resolve(&more), [2]);
-        assert_eq!(screen.press_miss(&more), None);
+        assert_eq!(screen.press_miss(&more, PressKind::Mouse), None);
         assert_eq!(
-            screen.press_miss(&Selector::parse("More >> nth=1").unwrap()),
+            screen.press_miss(&Selector::parse("More >> nth=1").unwrap(), PressKind::Mouse),
             None
         );
     }
@@ -6529,7 +6550,7 @@ mod tests {
         // The clip is still empty when its edge runs through the text.
         screen.apply(&batch(vec![frame(12, 0.0, -10.0, 100.0, 20.0)]));
         let clipped = Selector::parse("clipped").unwrap();
-        let hint = screen.press_miss(&clipped).unwrap();
+        let hint = screen.press_miss(&clipped, PressKind::Mouse).unwrap();
         assert!(hint.contains("clipped by `view:10`"), "{hint}");
         // A scroll view the user cannot scroll clips as a box does.
         let locked = nsh_core::ScrollBehavior {
@@ -6574,12 +6595,12 @@ mod tests {
         // The viewport moved on screen. Only rows after its start can scroll in.
         assert_eq!(screen.texts(), ["row"]);
         let row = Selector::parse("row").unwrap();
-        assert_eq!(screen.press_miss(&row), None);
+        assert_eq!(screen.press_miss(&row, PressKind::Mouse), None);
         // Keep the row inside the window but outside the scroll view.
         screen.set_viewport(Size::new(Points(400.0), Points(350.0)));
         screen.scroll_mut(2).unwrap().locked = true;
         assert!(screen.texts().is_empty());
-        let hint = screen.press_miss(&row).unwrap();
+        let hint = screen.press_miss(&row, PressKind::Mouse).unwrap();
         assert!(hint.contains("clipped by `view:2`"), "{hint}");
         screen.apply(&batch(vec![style(4, |s| {
             s.transform.push(TranslateY, -150.0);
@@ -6642,7 +6663,10 @@ mod tests {
         assert_eq!(screen.layout("id:tip"), Ok(None));
         screen.apply(&batch(vec![beyond(2, true)]));
         assert_eq!(screen.texts(), ["Copy the id", "Inside"]);
-        assert_eq!(screen.press_miss(&Selector::parse("id:tip").unwrap()), None);
+        assert_eq!(
+            screen.press_miss(&Selector::parse("id:tip").unwrap(), PressKind::Mouse),
+            None
+        );
         let layout = screen.layout("id:tip").unwrap().expect("on screen");
         assert_eq!(layout.bounds.origin.y, Points(-25.0));
         assert!(!layout.hidden);
